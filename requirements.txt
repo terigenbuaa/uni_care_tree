@@ -1,0 +1,6 @@
+numpy>=1.23,<3
+opencv-python-headless>=4.8,<5
+
+# 以下依赖使用机器狗 Ubuntu 中已经安装的版本，不要通过 pip 覆盖：
+# - ROS 2: rclpy, sensor_msgs, sensor_msgs_py
+# - Unitree: unitree_sdk2py, cyclonedds==0.10.2

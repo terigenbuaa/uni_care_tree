@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "unitree-red-target"
+version = "0.1.0"
+description = "Go2 EDU red target approach and safe stop controller"
+requires-python = ">=3.8"
+dependencies = [
+  "numpy>=1.23,<3",
+  "opencv-python-headless>=4.8,<5",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
