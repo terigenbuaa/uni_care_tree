@@ -26,7 +26,13 @@ class RedTargetDetector:
         self.confirmed = False
         self.depth_history = deque(maxlen=int(depth_cfg.get("temporal_window_frames", 5)))
 
-    def process(self, frame: Any, depth_m: Any, timestamp: float) -> Tuple[Detection, RangeReading, Any]:
+    def process(
+        self,
+        frame: Any,
+        depth_m: Any,
+        timestamp: float,
+        intrinsics: Any = None,
+    ) -> Tuple[Detection, RangeReading, Any]:
         cv2, np = self.cv2, self.np
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
         mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
@@ -97,6 +103,24 @@ class RedTargetDetector:
             (16, 64), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2,
         )
 
+        depth_reading = self._measure_depth(depth_m, target_mask, timestamp)
+        target_forward = None
+        target_left = None
+        bearing_rad = None
+        if bbox is not None and depth_reading.valid and depth_reading.distance_m is not None and intrinsics is not None:
+            try:
+                fx, _fy, ppx, _ppy = (float(value) for value in intrinsics)
+                if fx > 0.0:
+                    x, _y, w, _h = bbox
+                    center_x = x + w / 2.0
+                    target_forward = float(depth_reading.distance_m)
+                    target_right = (center_x - ppx) * target_forward / fx
+                    # RealSense optical x 向右；机器人 body y 约定向左。
+                    target_left = -target_right
+                    bearing_rad = math.atan2(target_left, target_forward)
+            except (TypeError, ValueError, ZeroDivisionError):
+                self.logger.debug("相机内参不可用，跳过目标三维反投影", exc_info=True)
+
         detection = Detection(
             timestamp=timestamp,
             found=self.confirmed and raw_found,
@@ -107,9 +131,10 @@ class RedTargetDetector:
             bbox=bbox,
             confirm_count=self.confirm_count,
             lost_count=self.lost_count,
+            target_forward_m=target_forward,
+            target_left_m=target_left,
+            bearing_rad=bearing_rad,
         )
-
-        depth_reading = self._measure_depth(depth_m, target_mask, timestamp)
         if depth_reading.valid and depth_reading.distance_m is not None:
             cv2.putText(
                 annotated,

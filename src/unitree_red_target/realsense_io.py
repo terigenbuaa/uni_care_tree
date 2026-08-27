@@ -18,6 +18,7 @@ class RealSenseWorker:
         self._thread: Optional[threading.Thread] = None
         self._error: Optional[str] = None
         self._frame_id = 0
+        self._intrinsics: Optional[Tuple[float, float, float, float]] = None
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name="realsense-d435i", daemon=True)
@@ -58,9 +59,17 @@ class RealSenseWorker:
             profile = pipeline.start(config)
             align = rs.align(rs.stream.color)
             depth_scale = float(profile.get_device().first_depth_sensor().get_depth_scale())
+            color_intrinsics = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
+            self._intrinsics = (
+                float(color_intrinsics.fx),
+                float(color_intrinsics.fy),
+                float(color_intrinsics.ppx),
+                float(color_intrinsics.ppy),
+            )
             self.logger.info(
-                "D435i 已启动 | name=%s | serial=%s | firmware=%s | size=%dx%d | fps=%d | depth_scale=%.9f",
+                "D435i 已启动 | name=%s | serial=%s | firmware=%s | size=%dx%d | fps=%d | depth_scale=%.9f | intrinsics=(fx=%.1f,fy=%.1f,cx=%.1f,cy=%.1f)",
                 name, serial, firmware, width, height, fps, depth_scale,
+                self._intrinsics[0], self._intrinsics[1], self._intrinsics[2], self._intrinsics[3],
             )
 
             timeout_ms = int(self.cfg.get("frame_timeout_ms", 2000))
@@ -119,6 +128,10 @@ class RealSenseWorker:
     @property
     def error(self) -> Optional[str]:
         return self._error
+
+    @property
+    def intrinsics(self) -> Optional[Tuple[float, float, float, float]]:
+        return self._intrinsics
 
     def stop(self) -> None:
         self._stop.set()

@@ -13,6 +13,12 @@ class ControlState(str, Enum):
     APPROACHING = "APPROACHING"
     STOPPED = "STOPPED"
     SAFE_STOP = "SAFE_STOP"
+    ORBIT_ENTRY = "ORBIT_ENTRY"
+    ORBIT_VISIBLE = "ORBIT_VISIBLE"
+    ORBIT_PREDICTED = "ORBIT_PREDICTED"
+    REACQUIRE_BLEND = "REACQUIRE_BLEND"
+    REACQUIRE_SLOW = "REACQUIRE_SLOW"
+    COMPLETE = "COMPLETE"
 
 
 @dataclass(frozen=True)
@@ -26,6 +32,9 @@ class Detection:
     bbox: Optional[Tuple[int, int, int, int]] = None
     confirm_count: int = 0
     lost_count: int = 0
+    target_forward_m: Optional[float] = None
+    target_left_m: Optional[float] = None
+    bearing_rad: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -46,3 +55,37 @@ class MotionCommand:
     yaw_rate: float
     reason: str
     front_gap_m: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class RobotPose:
+    """机器人在局部 odom 平面中的位姿和健康状态。"""
+
+    timestamp: float
+    x_m: float
+    y_m: float
+    yaw_rad: float
+    vx_mps: float = 0.0
+    vy_mps: float = 0.0
+    yaw_rate_rps: float = 0.0
+    roll_rad: float = 0.0
+    pitch_rad: float = 0.0
+    valid: bool = True
+
+
+@dataclass(frozen=True)
+class TargetWorldMeasurement:
+    """一次视觉测得的静态目标世界坐标。"""
+
+    timestamp: float
+    x_m: float
+    y_m: float
+    valid: bool = True
+
+
+@dataclass(frozen=True)
+class OrbitProgress:
+    signed_angle_rad: float = 0.0
+    directional_angle_rad: float = 0.0
+    travelled_m: float = 0.0
+    valid_updates: int = 0

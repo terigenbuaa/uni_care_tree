@@ -2,6 +2,7 @@ import sys
 import struct
 import time
 import unittest
+import math
 import importlib.util
 import logging
 from pathlib import Path
@@ -14,6 +15,9 @@ from unitree_red_target.config import load_config
 from unitree_red_target.controller import ApproachController
 from unitree_red_target.lidar import RangeEstimator
 from unitree_red_target.models import ControlState, Detection, RangeReading
+from unitree_red_target.models import RobotPose
+from unitree_red_target.geometry import CommandSmoother, OrbitProgressTracker
+from unitree_red_target.orbit_controller import ExtinguisherOrbitController
 from unitree_red_target.pointcloud import PointCloudFormatError, read_xyz_points
 
 
@@ -130,6 +134,83 @@ class ControllerTests(unittest.TestCase):
         cmd = self.controller.decide(now, detection, lidar)
         self.assertEqual(cmd.state, ControlState.SEARCHING)
         self.assertEqual(cmd.vx, 0.0)
+
+
+class OrbitGeometryTests(unittest.TestCase):
+    def test_slew_limiter_changes_command_gradually(self):
+        smoother = CommandSmoother()
+        first = smoother.update(0.3, -0.2, 0.4, 0.1, 0.5, 0.5, 1.0)
+        self.assertAlmostEqual(first[0], 0.05, places=6)
+        self.assertAlmostEqual(first[1], -0.05, places=6)
+        self.assertAlmostEqual(first[2], 0.1, places=6)
+
+    def test_orbit_progress_rejects_large_angle_jump(self):
+        tracker = OrbitProgressTracker(direction=1.0, min_radius_m=0.1)
+        tracker.reset((1.0, 0.0))
+        self.assertFalse(tracker.update((0.0, 1.0), max_angle_step_rad=0.5))
+        self.assertAlmostEqual(tracker.directional_angle_rad, 0.0, places=6)
+        self.assertTrue(tracker.update((0.98, 0.20), max_angle_step_rad=0.5))
+        self.assertGreater(tracker.directional_angle_rad, 0.0)
+
+
+class OrbitControllerTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = load_config(str(ROOT / "config" / "go2_red_target.json"))
+        self.controller = ExtinguisherOrbitController(self.cfg, logging.getLogger("orbit-test"), motion_allowed=True)
+
+    def _observation(self, timestamp, depth=1.50, forward=None, left=0.0):
+        if forward is None:
+            forward = depth
+        detection = Detection(
+            timestamp, True, True, center_error=0.0,
+            target_forward_m=forward, target_left_m=left,
+            bearing_rad=0.0,
+        )
+        return detection, RangeReading(timestamp, True, depth, 200, "d435i")
+
+    def test_lock_then_approach(self):
+        pose = RobotPose(0.0, 0.0, 0.0, 0.0)
+        for index in range(8):
+            now = 10.0 + index * 0.05
+            detection, depth = self._observation(now)
+            command = self.controller.decide(now, detection, depth, pose)
+        self.assertTrue(self.controller.target_lock.frozen)
+        self.assertEqual(command.state, ControlState.APPROACHING)
+        self.assertGreater(command.vx, 0.0)
+
+    def test_approach_enters_orbit_without_stop_command(self):
+        pose = RobotPose(0.0, 0.0, 0.0, 0.0)
+        for index in range(8):
+            now = 20.0 + index * 0.05
+            detection, depth = self._observation(now)
+            self.controller.decide(now, detection, depth, pose)
+        # Move close enough that front_gap = 0.60 m.
+        now = 21.0
+        detection, depth = self._observation(now, depth=0.70, forward=0.70)
+        command = self.controller.decide(now, detection, depth, RobotPose(0.80, 0.0, 0.0, 0.0))
+        self.assertIn(command.state, (ControlState.ORBIT_ENTRY, ControlState.ORBIT_VISIBLE))
+        # Entry is ramped; it must not create a hard StopMove-equivalent command.
+        self.assertGreaterEqual(command.vx, 0.0)
+
+    def test_short_visual_loss_keeps_predicted_command(self):
+        pose = RobotPose(0.0, 0.0, 0.0, 0.0)
+        for index in range(8):
+            now = 30.0 + index * 0.05
+            detection, depth = self._observation(now)
+            self.controller.decide(now, detection, depth, pose)
+        now = 31.0
+        detection, depth = self._observation(now, depth=0.70, forward=0.70)
+        self.controller.decide(now, detection, depth, RobotPose(0.80, 0.0, 0.0, 0.0))
+        self.controller.decide(32.0, None, None, RobotPose(0.80, 0.02, 0.0, 0.0))
+        self.assertIn(self.controller.state, (ControlState.ORBIT_ENTRY, ControlState.ORBIT_PREDICTED, ControlState.ORBIT_VISIBLE))
+
+    def test_hard_posture_limit_requests_safe_stop(self):
+        pose = RobotPose(0.0, 0.0, 0.0, 0.0, roll_rad=math.radians(30.0))
+        now = 40.0
+        detection, depth = self._observation(now)
+        command = self.controller.decide(now, detection, depth, pose)
+        self.assertEqual(command.state, ControlState.SAFE_STOP)
+        self.assertEqual(command.vx, 0.0)
 
 
 @unittest.skipUnless(CV2_AVAILABLE, "OpenCV is only available on the robot runtime")

@@ -1,3 +1,3 @@
-"""Go2 EDU red target approach controller."""
+"""Go2 EDU 红色灭火器识别、接近与连续绕行控制器。"""
 
 __version__ = "0.1.0"

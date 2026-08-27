@@ -80,12 +80,49 @@ def validate_config(cfg: Dict[str, Any]) -> None:
     if not 1 <= stop_hold <= 30:
         errors.append("safety.stop_hold_before_exit_s 必须在 1 到 30 秒之间")
 
+    posture_warn = float(cfg["safety"].get("posture_warn_deg", -1))
+    posture_hard = float(cfg["safety"].get("posture_hard_deg", -1))
+    if not 0 < posture_warn < posture_hard <= 60:
+        errors.append("safety.posture_warn_deg 和 posture_hard_deg 必须满足 0 < warn < hard <= 60")
+
     alignment_timeout = float(cfg["safety"].get("alignment_response_timeout_s", 0))
     if not 1 <= alignment_timeout <= 10:
         errors.append("safety.alignment_response_timeout_s 必须在 1 到 10 秒之间")
     direction_pause = float(cfg["safety"].get("direction_change_pause_s", -1))
     if not 0 <= direction_pause <= 5:
         errors.append("safety.direction_change_pause_s 必须在 0 到 5 秒之间")
+
+    orbit = cfg.get("orbit", {})
+    if not isinstance(orbit, dict):
+        errors.append("orbit 必须是对象")
+        orbit = {}
+    if bool(orbit.get("enabled", False)):
+        direction = float(orbit.get("direction", 0))
+        if direction not in (-1.0, 1.0):
+            errors.append("orbit.direction 必须是 -1.0 或 1.0")
+        nominal = float(orbit.get("nominal_clearance_m", -1))
+        preferred_min = float(orbit.get("preferred_clearance_min_m", -1))
+        preferred_max = float(orbit.get("preferred_clearance_max_m", -1))
+        hard_min = float(orbit.get("hard_min_clearance_m", -1))
+        if not 0.2 <= nominal <= 2.0:
+            errors.append("orbit.nominal_clearance_m 必须在 0.2 到 2.0 米之间")
+        if not 0.2 <= hard_min <= preferred_min <= preferred_max <= 2.5:
+            errors.append("orbit 距离带必须满足 0.2 <= hard_min <= preferred_min <= preferred_max <= 2.5")
+        orbit_speed = float(orbit.get("orbit_speed_mps", -1))
+        if not 0.02 <= orbit_speed <= 0.5:
+            errors.append("orbit.orbit_speed_mps 必须在 0.02 到 0.50 m/s 之间")
+        max_orbit = float(orbit.get("max_orbit_speed_mps", -1))
+        if not orbit_speed <= max_orbit <= 0.5:
+            errors.append("orbit.max_orbit_speed_mps 必须不小于 orbit.orbit_speed_mps 且不超过 0.50 m/s")
+        max_yaw = float(orbit.get("max_yaw_rate_rps", -1))
+        if not 0.05 <= max_yaw <= 1.5:
+            errors.append("orbit.max_yaw_rate_rps 必须在 0.05 到 1.5 rad/s 之间")
+        blind = [float(orbit.get(name, -1)) for name in ("full_speed_blind_s", "reduced_speed_blind_s", "final_blind_stop_s")]
+        if not 0 <= blind[0] <= blind[1] <= blind[2] <= 30:
+            errors.append("orbit 目标丢失时间阈值必须递增且不超过 30 秒")
+        for name in ("max_linear_accel_mps2", "max_lateral_accel_mps2", "max_yaw_accel_rps2"):
+            if float(orbit.get(name, -1)) <= 0:
+                errors.append("orbit.{} 必须大于 0".format(name))
 
     axes = [cfg["lidar"].get(name) for name in ("forward_axis", "left_axis", "up_axis")]
     if sorted(axes) != ["x", "y", "z"]:

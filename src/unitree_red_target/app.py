@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import logging
+import math
 import platform
 import signal
 import socket
@@ -14,16 +15,17 @@ from typing import Any, Dict, Optional
 
 from . import __version__
 from .config import ConfigError, load_config
-from .controller import ApproachController
 from .detector import RedTargetDetector
 from .logging_utils import EventWriter, log_stage, setup_logging
 from .models import ControlState, Detection, MotionCommand, RangeReading
+from .orbit_controller import ExtinguisherOrbitController
 from .realsense_io import RealSenseWorker
+from .robot_state import RobotStateWorker
 from .unitree_io import SportMotionClient, UnitreeContext
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Go2 EDU 红色目标识别与 0.5m 停车")
+    parser = argparse.ArgumentParser(description="Go2 EDU 红色灭火器识别、接近与一周绕行")
     parser.add_argument("--config", default="config/go2_red_target.json")
     parser.add_argument("--interface", help="覆盖配置中的 Unitree 内部通信网卡，例如 eth0")
     parser.add_argument("--check-only", action="store_true", help="只做环境检查，不连接传感器")
@@ -80,8 +82,7 @@ def motion_gate(cfg: Dict[str, Any], args: argparse.Namespace, logger: logging.L
         "配置 motion_enabled_in_config": bool(safety["motion_enabled_in_config"]),
         "深度已校验或允许首次试跑": bool(safety["depth_distance_verified"]) or first_trial_override,
         "相机偏移已测量或允许估算": bool(safety["camera_offset_measured"]) or first_trial_override,
-        "禁用自动转向": not bool(cfg["control"].get("allow_yaw", False)),
-        "启用低速自动横移": bool(cfg["control"].get("allow_lateral", False)),
+        "启用自动绕行": bool(cfg.get("orbit", {}).get("enabled", False)),
         "确认字符串正确": args.confirm_motion == safety["motion_confirmation_text"],
     }
     for name, passed in checks.items():
@@ -109,6 +110,7 @@ def run(args: argparse.Namespace) -> int:
     logger, events, runtime = setup_logging(cfg["app"]["runtime_dir"], cfg["app"]["log_level"])
     interface = cfg["robot"]["network_interface"]
     camera: Optional[RealSenseWorker] = None
+    state_worker: Optional[RobotStateWorker] = None
     motion: Optional[SportMotionClient] = None
     stop_event = threading.Event()
 
@@ -135,6 +137,8 @@ def run(args: argparse.Namespace) -> int:
         log_stage(logger, events, 3, 6, "按需初始化 Unitree 运动通信")
         if motion_enabled:
             UnitreeContext.initialize(int(cfg["robot"]["dds_domain_id"]), interface, logger)
+            state_worker = RobotStateWorker(cfg["robot"], logger)
+            state_worker.start()
         else:
             logger.info("观察模式跳过 Unitree DDS 初始化；不会创建运动客户端")
 
@@ -144,7 +148,7 @@ def run(args: argparse.Namespace) -> int:
 
         log_stage(logger, events, 5, 6, "初始化红色目标与深度测距器")
         detector = RedTargetDetector(cfg["detector"], cfg["depth"], logger)
-        controller = ApproachController(cfg["control"])
+        controller = ExtinguisherOrbitController(cfg, logger, motion_allowed=motion_enabled)
         motion_started_at: Optional[float] = None
         if motion_enabled:
             motion = SportMotionClient(float(cfg["robot"]["sdk_timeout_s"]), logger)
@@ -181,18 +185,16 @@ def run(args: argparse.Namespace) -> int:
         image_path = runtime / "latest_annotated.jpg"
         startup_deadline = time.monotonic() + float(cfg["app"]["startup_sensor_timeout_s"])
         stopped_since: Optional[float] = None
-        alignment_started_at: Optional[float] = None
-        alignment_start_error: Optional[float] = None
-        alignment_best_error: Optional[float] = None
-        alignment_last_improvement_at: Optional[float] = None
-        motion_pause_until = 0.0
+        completion_stop_sent = False
 
         while not stop_event.is_set():
             loop_start = time.monotonic()
             camera_item = camera.latest()
             if camera_item is not None and camera_item[0] != last_camera_id:
                 frame_id, frame_time, frame, depth_m = camera_item
-                latest_detection, range_reading, annotated = detector.process(frame, depth_m, frame_time)
+                latest_detection, range_reading, annotated = detector.process(
+                    frame, depth_m, frame_time, camera.intrinsics,
+                )
                 last_camera_id = frame_id
                 if loop_start - last_image_save >= float(cfg["app"]["annotated_frame_interval_s"]):
                     if detector.save_image(str(image_path), annotated):
@@ -200,82 +202,8 @@ def run(args: argparse.Namespace) -> int:
                     else:
                         logger.warning("标注图保存失败 | path=%s", image_path)
 
-            command = controller.decide(loop_start, latest_detection, range_reading)
-
-            changing_motion_axis = (
-                motion is not None
-                and last_state in (ControlState.ALIGNING, ControlState.APPROACHING)
-                and command.state in (ControlState.ALIGNING, ControlState.APPROACHING)
-                and command.state != last_state
-            )
-            if changing_motion_axis:
-                motion_pause_until = loop_start + float(cfg["safety"]["direction_change_pause_s"])
-                logger.warning(
-                    "切换运动方向前停车等待 | from=%s | to=%s | pause=%.1fs",
-                    last_state.value, command.state.value,
-                    float(cfg["safety"]["direction_change_pause_s"]),
-                )
-            motion_transition_paused = motion is not None and loop_start < motion_pause_until
-
-            if (
-                motion is not None
-                and command.state == ControlState.ALIGNING
-                and latest_detection is not None
-                and not motion_transition_paused
-            ):
-                current_alignment_error = abs(float(latest_detection.center_error))
-                if alignment_started_at is None:
-                    alignment_started_at = loop_start
-                    alignment_start_error = current_alignment_error
-                    alignment_best_error = current_alignment_error
-                    alignment_last_improvement_at = loop_start
-                    logger.warning(
-                        "开始横移响应监测 | initial_abs_error=%.3f | timeout=%.1fs",
-                        current_alignment_error,
-                        float(cfg["safety"]["alignment_response_timeout_s"]),
-                    )
-                else:
-                    alignment_elapsed = loop_start - alignment_started_at
-                    initial_error = float(alignment_start_error or 0.0)
-                    wrong_margin = float(cfg["safety"]["alignment_wrong_way_margin"])
-                    min_improvement = float(cfg["safety"]["alignment_min_improvement"])
-                    best_error = float(alignment_best_error if alignment_best_error is not None else initial_error)
-                    if current_alignment_error <= best_error - min_improvement:
-                        alignment_best_error = current_alignment_error
-                        alignment_last_improvement_at = loop_start
-                        logger.info(
-                            "横移误差改善 | previous_best=%.3f | current=%.3f",
-                            best_error, current_alignment_error,
-                        )
-                    if (
-                        alignment_elapsed >= float(cfg["safety"]["alignment_wrong_way_delay_s"])
-                        and current_alignment_error >= initial_error + wrong_margin
-                    ):
-                        logger.error(
-                            "横移方向疑似错误，立即停车 | initial=%.3f | current=%.3f | elapsed=%.1fs",
-                            initial_error, current_alignment_error, alignment_elapsed,
-                        )
-                        events.write("alignment_wrong_way", initial_error=initial_error, current_error=current_alignment_error)
-                        return 5
-                    if (
-                        alignment_last_improvement_at is not None
-                        and loop_start - alignment_last_improvement_at
-                        >= float(cfg["safety"]["alignment_response_timeout_s"])
-                    ):
-                        logger.error(
-                            "横移持续未改善，立即停车 | initial=%.3f | best=%.3f | current=%.3f | stalled=%.1fs",
-                            initial_error,
-                            float(alignment_best_error if alignment_best_error is not None else initial_error),
-                            current_alignment_error,
-                            loop_start - alignment_last_improvement_at,
-                        )
-                        events.write("alignment_no_response", initial_error=initial_error, current_error=current_alignment_error)
-                        return 5
-            else:
-                alignment_started_at = None
-                alignment_start_error = None
-                alignment_best_error = None
-                alignment_last_improvement_at = None
+            pose = state_worker.latest() if state_worker is not None else None
+            command = controller.decide(loop_start, latest_detection, range_reading, pose)
 
             if command.state != last_state:
                 logger.warning(
@@ -294,10 +222,22 @@ def run(args: argparse.Namespace) -> int:
 
             if motion is not None:
                 try:
-                    if motion_transition_paused:
+                    if command.state == ControlState.SAFE_STOP:
                         motion.stop()
+                        events.write("safe_stop", reason=command.reason)
+                        return 5
+                    elif command.state == ControlState.COMPLETE:
+                        motion.move(command.vx, command.vy, command.yaw_rate)
+                        if (
+                            not completion_stop_sent
+                            and abs(command.vx) < 0.01
+                            and abs(command.vy) < 0.01
+                            and abs(command.yaw_rate) < 0.01
+                        ):
+                            motion.stop()
+                            completion_stop_sent = True
                     elif command.vx == 0.0 and command.vy == 0.0 and command.yaw_rate == 0.0:
-                        motion.stop()
+                        motion.move(0.0, 0.0, 0.0)
                     else:
                         motion.move(command.vx, command.vy, command.yaw_rate)
                 except Exception as exc:
@@ -306,20 +246,20 @@ def run(args: argparse.Namespace) -> int:
                     motion.stop()
                     stop_event.set()
 
-            if motion is not None and command.state == ControlState.STOPPED:
+            if motion is not None and command.state == ControlState.COMPLETE:
                 if stopped_since is None:
                     stopped_since = loop_start
                     logger.warning(
-                        "目标已到达 | front_gap=%s | 将保持停车 %.1fs 后退出",
+                        "一周环绕完成 | front_gap=%s | 将保持停车 %.1fs 后退出",
                         "{:.3f}m".format(command.front_gap_m) if command.front_gap_m is not None else "N/A",
                         float(cfg["safety"]["stop_hold_before_exit_s"]),
                     )
-                    events.write("target_reached", front_gap_m=command.front_gap_m)
+                    events.write("orbit_completed", front_gap_m=command.front_gap_m, progress_rad=controller.orbit_progress_rad)
                 elif loop_start - stopped_since >= float(cfg["safety"]["stop_hold_before_exit_s"]):
                     logger.info("停车保持完成，任务成功结束")
-                    events.write("mission_completed", front_gap_m=command.front_gap_m)
+                    events.write("mission_completed", front_gap_m=command.front_gap_m, progress_rad=controller.orbit_progress_rad)
                     return 0
-            elif command.state != ControlState.STOPPED:
+            elif command.state != ControlState.COMPLETE:
                 stopped_since = None
 
             if motion_started_at is not None:
@@ -332,18 +272,29 @@ def run(args: argparse.Namespace) -> int:
             if loop_start - last_status >= float(cfg["app"]["status_interval_s"]):
                 depth_age = loop_start - range_reading.timestamp if range_reading else None
                 camera_age = loop_start - latest_detection.timestamp if latest_detection else None
+                details = controller.details
+                target_world = details.get("target_world")
+                visible = bool(details.get("visible", False))
+                lost_age = details.get("lost_age_s")
+                bearing = details.get("bearing_rad")
+                progress = details.get("progress_rad", 0.0)
                 logger.info(
-                    "STATUS | mode=%s | state=%s | camera_age=%s | target=%s | raw_target=%s | error=%s | depth_age=%s | target_depth=%s | depth_pixels=%s | front_gap=%s | cmd=(vx=%.3f,vy=%.3f,yaw=%.3f) | reason=%s",
+                    "STATUS | mode=%s | state=%s | pose=%s | camera_age=%s | target=%s | raw_target=%s | error=%s | bearing=%s | depth_age=%s | target_depth=%s | depth_pixels=%s | front_gap=%s | lost_age=%s | progress_deg=%.1f | target_world=%s | cmd=(vx=%.3f,vy=%.3f,yaw=%.3f) | reason=%s",
                     "MOTION" if motion is not None else "OBSERVE",
                     command.state.value,
+                    "OK" if pose is not None and pose.valid else "N/A",
                     "{:.3f}s".format(camera_age) if camera_age is not None else "N/A",
-                    latest_detection.found if latest_detection else False,
+                    visible,
                     latest_detection.raw_found if latest_detection else False,
                     "{:+.3f}".format(latest_detection.center_error) if latest_detection else "N/A",
+                    "{:+.3f}rad".format(bearing) if bearing is not None else "N/A",
                     "{:.3f}s".format(depth_age) if depth_age is not None else "N/A",
                     "{:.3f}m".format(range_reading.distance_m) if range_reading and range_reading.distance_m is not None else "N/A",
                     range_reading.point_count if range_reading else 0,
                     "{:.3f}m".format(command.front_gap_m) if command.front_gap_m is not None else "N/A",
+                    "{:.3f}s".format(lost_age) if lost_age is not None and math.isfinite(float(lost_age)) else "N/A",
+                    math.degrees(float(progress)),
+                    target_world,
                     command.vx, command.vy, command.yaw_rate, command.reason,
                 )
                 events.write(
@@ -353,9 +304,17 @@ def run(args: argparse.Namespace) -> int:
                     target=latest_detection.found if latest_detection else False,
                     raw_target=latest_detection.raw_found if latest_detection else False,
                     center_error=latest_detection.center_error if latest_detection else None,
+                    bearing_rad=bearing,
                     target_depth_m=range_reading.distance_m if range_reading else None,
                     depth_pixels=range_reading.point_count if range_reading else 0,
                     front_gap_m=command.front_gap_m,
+                    target_visible=visible,
+                    target_lost_s=lost_age if lost_age is not None and math.isfinite(float(lost_age)) else None,
+                    orbit_progress_rad=progress,
+                    target_world=target_world,
+                    pose_x_m=pose.x_m if pose else None,
+                    pose_y_m=pose.y_m if pose else None,
+                    pose_yaw_rad=pose.yaw_rad if pose else None,
                     command_vx=command.vx,
                     command_vy=command.vy,
                     command_yaw=command.yaw_rate,
@@ -363,10 +322,15 @@ def run(args: argparse.Namespace) -> int:
                 )
                 last_status = loop_start
 
-            if loop_start > startup_deadline and (latest_detection is None or range_reading is None):
+            if loop_start > startup_deadline and (
+                latest_detection is None
+                or range_reading is None
+                or (motion is not None and pose is None)
+            ):
                 logger.error(
-                    "D435i 启动超时 | color=%s | depth=%s | camera_error=%s",
-                    latest_detection is not None, range_reading is not None, camera.error,
+                    "传感器启动超时 | color=%s | depth=%s | pose=%s | camera_error=%s | pose_error=%s",
+                    latest_detection is not None, range_reading is not None, pose is not None,
+                    camera.error, state_worker.error if state_worker is not None else None,
                 )
                 return 3
 
@@ -389,6 +353,8 @@ def run(args: argparse.Namespace) -> int:
                 motion.stop()
             except Exception:
                 logger.exception("退出清理时 StopMove 失败")
+        if state_worker is not None:
+            state_worker.stop()
         if camera is not None:
             camera.stop()
         if 'events' in locals():
