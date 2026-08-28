@@ -151,3 +151,37 @@ class SportMotionClient:
         code = self.client.StopMove()
         if code != 0:
             self.logger.error("StopMove 调用失败 | code=%s", code)
+
+
+class AvoidMotionClient:
+    """通过 Go2 原厂避障运动服务持续发送前进/转向速度。"""
+
+    def __init__(self, timeout_s: float, logger: logging.Logger) -> None:
+        from unitree_sdk2py.go2.obstacles_avoid.obstacles_avoid_client import (  # type: ignore
+            ObstaclesAvoidClient,
+        )
+
+        self.logger = logger
+        self.client = ObstaclesAvoidClient()
+        if hasattr(self.client, "SetTimeout"):
+            self.client.SetTimeout(float(timeout_s))
+        self.client.Init()
+        self._require_ok("UseRemoteCommandFromApi", self.client.UseRemoteCommandFromApi(True))
+        self._require_ok("SwitchSet", self.client.SwitchSet(True))
+        self.logger.warning("避障运动接口已初始化 | remote_api=true | switch=true")
+
+    @staticmethod
+    def _require_ok(action: str, code: Any) -> None:
+        # 不同 SDK2 版本有的返回 0，有的初始化接口不返回值。
+        if code not in (None, 0):
+            raise RuntimeError("{} 调用失败，code={}".format(action, code))
+
+    def move(self, vx: float, vy: float, yaw_rate: float) -> None:
+        code = self.client.Move(float(vx), float(vy), float(yaw_rate))
+        self._require_ok("ObstaclesAvoidClient.Move", code)
+
+    def stop(self) -> None:
+        try:
+            self.move(0.0, 0.0, 0.0)
+        except Exception as exc:
+            self.logger.error("避障运动接口零速度停车失败 | error=%s", exc)

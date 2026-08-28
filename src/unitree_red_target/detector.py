@@ -25,6 +25,7 @@ class RedTargetDetector:
         self.lost_count = 0
         self.confirmed = False
         self.depth_history = deque(maxlen=int(depth_cfg.get("temporal_window_frames", 5)))
+        self.last_depth_sample_at = None
 
     def process(
         self,
@@ -82,6 +83,8 @@ class RedTargetDetector:
             self.confirm_count = 0
             if self.lost_count >= int(self.cfg["lost_frames"]):
                 self.confirmed = False
+                self.depth_history.clear()
+                self.last_depth_sample_at = None
 
         if self.confirmed != previous:
             self.logger.info(
@@ -123,7 +126,8 @@ class RedTargetDetector:
 
         detection = Detection(
             timestamp=timestamp,
-            found=self.confirmed and raw_found,
+            # 恢复机器狗实测版本的短时保持行为：单帧漏检不立即撤销目标。
+            found=self.confirmed,
             raw_found=raw_found,
             center_error=center_error,
             area_ratio=area_ratio,
@@ -152,7 +156,6 @@ class RedTargetDetector:
     def _measure_depth(self, depth_m: Any, target_mask: Any, timestamp: float) -> RangeReading:
         np, cv2 = self.np, self.cv2
         if depth_m is None or not np.any(target_mask):
-            self.depth_history.clear()
             return RangeReading(timestamp, False, None, 0, "d435i_aligned_depth", {"reason": 1.0})
 
         erode_px = int(self.depth_cfg.get("mask_erode_px", 4))
@@ -172,7 +175,6 @@ class RedTargetDetector:
         count = int(values.size)
         required = int(self.depth_cfg.get("min_valid_pixels", 80))
         if count < required:
-            self.depth_history.clear()
             return RangeReading(
                 timestamp, False, None, count, "d435i_aligned_depth",
                 {"required_pixels": float(required)},
@@ -180,7 +182,11 @@ class RedTargetDetector:
 
         percentile = float(self.depth_cfg.get("distance_percentile", 50.0))
         current = float(np.percentile(values, percentile))
+        reset_gap_s = float(self.depth_cfg.get("temporal_reset_gap_s", 0.30))
+        if self.last_depth_sample_at is not None and timestamp - self.last_depth_sample_at > reset_gap_s:
+            self.depth_history.clear()
         self.depth_history.append(current)
+        self.last_depth_sample_at = timestamp
         stable_frames = int(self.depth_cfg.get("min_stable_frames", 3))
         history = list(self.depth_history)
         spread = max(history) - min(history) if history else float("inf")

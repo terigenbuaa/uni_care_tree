@@ -1,15 +1,36 @@
 # Go2 EDU：深度相机识别灭火器、接近并连续绕行
 
-本项目使用 Go2 EDU 前部 Intel RealSense D435i 的彩色画面识别红色柱状目标，并使用与彩色画面对齐的深度图测量目标距离。机器狗先平滑接近到灭火器前方约 0.60 米，再以切向运动为主完成一周环绕。轨迹不要求是严格圆形；目标短暂离开相机视野时，程序使用 Go2 的 `rt/lf/sportmodestate` 位姿和已锁定的目标 `odom` 坐标继续预测。
+## 当前里程碑
+
+`v0.2.0-m1` 已在 Go2 EDU 实机上连续两次完成带底层避障的灭火器双圈绕行：累计 `710.5°`，遇到底层避障压停时自动朝已记住的目标转向，然后继续绕行，最后发送零速度退出。
+
+- [M1 双圈实机里程碑记录](docs/milestones/M1_TWO_LAP_AVOIDANCE_ORBIT.md)
+- [上机操作与排错说明](docs/OPERATIONS.md)
+- [版本变更记录](CHANGELOG.md)
+
+当前推荐的简单实机入口位于机器狗 `/home/unitree/unitree-simple-orbit`：
+
+```bash
+cd /home/unitree/unitree-simple-orbit
+bash scripts/run_observe.sh eth0
+# 确认识别与距离后按 Ctrl+C，再运行：
+./scripts/run_simple_orbit.sh --interface eth0
+```
+
+默认 `complete_angle_deg=710.0`，即两圈验收配置。简单入口使用原厂 `ObstaclesAvoidClient`，并在启动时确认底层避障为开启状态。
+
+本项目使用 Go2 EDU 前部 Intel RealSense D435i 的彩色画面识别红色柱状目标，并使用与彩色画面对齐的深度图测量目标距离。机器狗先接近到灭火器前方约 0.60 米，再以切向运动为主完成配置的绕行角度（当前为两圈）。轨迹不要求是严格圆形；目标短暂离开相机视野时，程序使用 Go2 的 `rt/lf/sportmodestate` 位姿和已锁定的目标 `odom` 坐标继续预测。
 
 当前版本不使用雷达，也不包含仿真输入。默认是安全的**观察模式**：只读取 D435i、输出识别/测距日志并保存标注图，不初始化运动接口。
 
-## 两种运行模式
+## 原有完整控制器（保留）
+
+以下观察/真实运动模式是项目原有的完整、安全门控制器说明，继续保留用于调试。M1 里程碑实机验收使用的是上面的 `run_simple_orbit.sh` 简单入口。
 
 ### 观察模式（先运行）
 
 ```bash
-cd /home/unitree/unitree
+cd /home/unitree/unitree-simple-orbit
 bash scripts/run_observe.sh eth0
 ```
 
@@ -49,7 +70,7 @@ cmd=(vx=...,vy=...,yaw=0)  前进、横移和转向控制量
 ### 真实运动模式（完成校验后才能运行）
 
 ```bash
-cd /home/unitree/unitree
+cd /home/unitree/unitree-simple-orbit
 bash scripts/run_motion.sh eth0
 ```
 
@@ -116,7 +137,7 @@ runtime/latest_annotated.jpg
 
 ## 环境与测试
 
-项目使用 `/home/unitree/unitree/.venv`，并已安装 ARM64 版 `pyrealsense2`。脚本会自动激活该虚拟环境。
+机器狗项目内的 `.venv` 当前链接到 `/home/unitree/unitree/.venv`，其中已安装 ARM64 版 `pyrealsense2`。脚本会自动激活该虚拟环境。
 
 仅检查环境：
 

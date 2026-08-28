@@ -228,13 +228,32 @@ class DepthDetectorTests(unittest.TestCase):
 
         reading = None
         for frame_id in range(cfg["depth"]["min_stable_frames"]):
-            detection, reading, _ = detector.process(image, depth, float(frame_id + 1))
+            detection, reading, _ = detector.process(image, depth, 1.0 + frame_id * 0.05)
 
         self.assertTrue(detection.found)
         self.assertIsNotNone(reading)
         self.assertTrue(reading.valid)
         self.assertAlmostEqual(reading.distance_m, 1.20, places=2)
         self.assertGreaterEqual(reading.point_count, cfg["depth"]["min_valid_pixels"])
+
+    def test_single_missed_frame_keeps_confirmed_target(self):
+        import numpy as np
+        from unitree_red_target.detector import RedTargetDetector
+
+        cfg = load_config(str(ROOT / "config" / "go2_red_target.json"))
+        detector = RedTargetDetector(cfg["detector"], cfg["depth"], logging.getLogger("test"))
+        target = np.zeros((480, 640, 3), dtype=np.uint8)
+        target[120:420, 270:370] = (0, 0, 255)
+        blank = np.zeros_like(target)
+        depth = np.full((480, 640), 1.20, dtype=np.float32)
+
+        for frame_id in range(cfg["detector"]["confirm_frames"]):
+            detection, _, _ = detector.process(target, depth, float(frame_id + 1))
+        self.assertTrue(detection.found)
+
+        detection, _, _ = detector.process(blank, depth, 4.0)
+        self.assertTrue(detection.found)
+        self.assertFalse(detection.raw_found)
 
 
 if __name__ == "__main__":
